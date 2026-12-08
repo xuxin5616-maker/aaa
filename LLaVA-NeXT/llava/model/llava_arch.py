@@ -424,8 +424,9 @@ class LlavaMetaForCausalLM(ABC):
                         else:
                             image_feature = torch.cat((base_image_feature, image_feature), dim=0)
                         ####################### Modified #########################
-                        if image_aspect_ratio == 'anyres_max_9_randomroi':
-                            image_feature = torch.cat((image_feature, extra_feature), dim=0)
+                        if image_aspect_ratio == 'anyres_max_9_randomroi' and extra_feature.shape[0]:
+                            extra_tokens = extra_feature.flatten(0, -2)
+                            image_feature = torch.cat((image_feature, extra_tokens), dim=0)
                             #print(image_feature.shape)
                         if "add_newl" in mm_patch_merge_type:
                             image_feature = torch.cat((image_feature, self.model.image_newline[None]), dim=0)

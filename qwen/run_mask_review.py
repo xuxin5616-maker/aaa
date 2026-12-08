@@ -28,6 +28,16 @@ def positive_int(value):
     return number
 
 
+def gpu_list(value):
+    devices = [device.strip() for device in value.split(",")]
+    for device in devices:
+        if not (device.isdecimal() or (device.startswith("GPU-") and len(device) > 4)):
+            raise argparse.ArgumentTypeError("expected comma-separated GPU indices or UUIDs")
+    if len(set(devices)) != len(devices):
+        raise argparse.ArgumentTypeError("GPU entries must be distinct")
+    return devices
+
+
 def make_conversation(row, data_root, prompt):
     image_path = find_image(data_root, row["image"])
     mask_path = data_root / row["mask"]
@@ -45,7 +55,16 @@ def make_conversation(row, data_root, prompt):
 
 
 def run_model(args, rows):
-    from vllm import LLM, SamplingParams
+    try:
+        from vllm import LLM, SamplingParams
+    except ModuleNotFoundError as error:
+        if error.name != "vllm":
+            raise
+        raise SystemExit(
+            f"vLLM is missing from {sys.executable}. "
+            "Install qwen/requirements.txt in a separate Qwen environment, "
+            "then run this script with that environment's Python."
+        ) from None
 
     print(
         f"Model: {args.model_path} | CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES', '(unset)')} "
@@ -85,10 +104,17 @@ def main():
     parser.add_argument("--labels", type=Path, default=DEFAULT_LABELS)
     parser.add_argument("--out-dir", type=Path, default=Path(__file__).resolve().parent / "outputs")
     parser.add_argument("--batch-size", type=positive_int, default=8)
-    parser.add_argument("--tensor-parallel-size", type=positive_int, default=1)
+    parser.add_argument("--tensor-parallel-size", type=positive_int, default=2, help="Number of GPUs (default: 2)")
+    parser.add_argument("--gpus", type=gpu_list, help="Comma-separated GPU indices or UUIDs, e.g. 2,3")
     parser.add_argument("--max-model-len", type=positive_int, default=8192)
     parser.add_argument("--limit", type=positive_int, help="Evaluate the first N rows for a smoke run")
     args = parser.parse_args()
+
+    if args.gpus is not None:
+        if len(args.gpus) < args.tensor_parallel_size:
+            parser.error(f"--gpus must list at least {args.tensor_parallel_size} GPUs for tensor parallelism")
+        os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+        os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(args.gpus)
 
     model_config = args.model_path / "config.json"
     if not model_config.is_file():
