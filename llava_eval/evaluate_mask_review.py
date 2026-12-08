@@ -11,7 +11,7 @@ MASK_REVIEW_PROMPT = """<image>
 
 <image>
 The first image is the original inspection image.
-The second image 2 is the detector's prediction for the same image.
+The second image is the detector's prediction for the same image.
 White marks regions flagged by the detector. Black marks unflagged regions.
 
 Inspect the entire original image and compare it with the prediction.
