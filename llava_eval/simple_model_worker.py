@@ -22,7 +22,8 @@ from llava.conversation import (default_conversation, conv_templates,
 
 class SimpleModelWorker:
     def __init__(self, model_path, model_base, model_name, device, 
-                 load_8bit=False, load_4bit=False, use_flash_attn=False, image_aspect_ratio=None):
+                 load_8bit=False, load_4bit=False, use_flash_attn=False, image_aspect_ratio=None,
+                 *, vision_tower_path=None):
         if model_path.endswith("/"):
             model_path = model_path[:-1]
         if model_name is None:
@@ -40,6 +41,8 @@ class SimpleModelWorker:
         # vocab_size = 152064 if '0.5b' not in self.model_name else 151936
         # ow_cfg={"vocab_size":vocab_size,}
         ow_cfg = {}
+        if vision_tower_path is not None:
+            ow_cfg["mm_vision_tower"] = os.fspath(vision_tower_path)
         if image_aspect_ratio is not None:
             print(f"overwrite image_aspect_ratio {image_aspect_ratio}")
             ow_cfg["image_aspect_ratio"]=image_aspect_ratio
