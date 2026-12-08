@@ -1,12 +1,17 @@
 import argparse
+import json
 import os
 from pathlib import Path
+import random
 import sys
 
 from score_mask_review import (
+    CLASS_LABELS,
+    CLASSES,
     DEFAULT_LABELS,
     index_rows,
     match_labels,
+    parse_answer,
     print_summary,
     read_rows,
     summarize,
@@ -54,7 +59,23 @@ def make_conversation(row, data_root, prompt):
     ]
 
 
+def choice_order(row, seed):
+    sample_seed = json.dumps([seed, row["origin_path"], row["mask"]])
+    codes = list(CLASSES)
+    random.Random(sample_seed).shuffle(codes)
+    return dict(zip(CLASSES, codes))
+
+
+def format_choices(choices):
+    return "\n".join(f"{letter}. {CLASS_LABELS[code]}" for letter, code in choices.items())
+
+
 def run_model(args, rows):
+    prompt = MASK_REVIEW_PROMPT.replace("<image>", "").strip()
+    original_choices = format_choices(dict(zip(CLASSES, CLASSES)))
+    if prompt.count(original_choices) != 1:
+        raise ValueError("Mask review prompt must contain the canonical A/B/C/D choices once")
+
     try:
         from vllm import LLM, SamplingParams
     except ModuleNotFoundError as error:
@@ -68,7 +89,7 @@ def run_model(args, rows):
 
     print(
         f"Model: {args.model_path} | CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES', '(unset)')} "
-        f"| tensor parallel size={args.tensor_parallel_size}",
+        f"| tensor parallel size={args.tensor_parallel_size} | shuffle seed={args.shuffle_seed}",
         flush=True,
     )
     model = LLM(
@@ -78,11 +99,14 @@ def run_model(args, rows):
         limit_mm_per_prompt={"image": 2, "video": 0},
     )
     sampling = SamplingParams(temperature=0.0, max_tokens=8)
-    prompt = MASK_REVIEW_PROMPT.replace("<image>", "").strip()
 
     for start in range(0, len(rows), args.batch_size):
         batch = rows[start : start + args.batch_size]
-        conversations = [make_conversation(row, args.data_root, prompt) for row in batch]
+        choice_maps = [choice_order(row, args.shuffle_seed) for row in batch]
+        conversations = [
+            make_conversation(row, args.data_root, prompt.replace(original_choices, format_choices(choices), 1))
+            for row, choices in zip(batch, choice_maps)
+        ]
         responses = model.chat(
             conversations,
             sampling_params=sampling,
@@ -91,8 +115,11 @@ def run_model(args, rows):
         )
         if len(responses) != len(batch):
             raise RuntimeError(f"Expected {len(batch)} model responses, got {len(responses)}")
-        for row, response in zip(batch, responses):
-            row["ans"] = response.outputs[0].text.strip()
+        for row, choices, response in zip(batch, choice_maps, responses):
+            raw_answer = response.outputs[0].text
+            row["raw_ans"] = raw_answer
+            row["choice_map"] = {letter: CLASS_LABELS[code] for letter, code in choices.items()}
+            row["ans"] = choices.get(parse_answer(raw_answer), "INVALID")
         print(f"Processed {start + len(batch)}/{len(rows)}", flush=True)
 
 
@@ -102,11 +129,12 @@ def main():
     parser.add_argument("--data-root", type=Path, default=DATA_ROOT)
     parser.add_argument("--input", type=Path, help="Defaults to DATA_ROOT/question_musc.jsonl")
     parser.add_argument("--labels", type=Path, default=DEFAULT_LABELS)
-    parser.add_argument("--out-dir", type=Path, default=Path(__file__).resolve().parent / "outputs")
+    parser.add_argument("--out-dir", type=Path, default=Path(__file__).resolve().parent / "outputs" / "shuffled")
     parser.add_argument("--batch-size", type=positive_int, default=8)
     parser.add_argument("--tensor-parallel-size", type=positive_int, default=2, help="Number of GPUs (default: 2)")
     parser.add_argument("--gpus", type=gpu_list, help="Comma-separated GPU indices or UUIDs, e.g. 2,3")
     parser.add_argument("--max-model-len", type=positive_int, default=8192)
+    parser.add_argument("--shuffle-seed", type=int, default=42, help="Seed for per-sample choice shuffling")
     parser.add_argument("--limit", type=positive_int, help="Evaluate the first N rows for a smoke run")
     args = parser.parse_args()
 

@@ -7,15 +7,17 @@ from tempfile import NamedTemporaryFile
 
 
 DEFAULT_LABELS = Path("/home/yz/xxy/data/datasets/json/Triad_eval_musc_maskreview.json")
-CLASSES = ("A", "B", "C", "D")
-PREDICTION_COLUMNS = (*CLASSES, "INVALID")
-LABEL_CODES = {
-    "no false alarm and no miss": "A",
-    "false alarm only": "B",
-    "miss only": "C",
-    "both a false alarm and a miss": "D",
-    "both a false alam and a miss": "D",
+CLASS_LABELS = {
+    "A": "No false alarm and no miss",
+    "B": "False alarm only",
+    "C": "Miss only",
+    "D": "Both a false alarm and a miss",
 }
+CLASSES = tuple(CLASS_LABELS)
+PREDICTION_COLUMNS = (*CLASSES, "INVALID")
+PREDICTION_LABELS = {**CLASS_LABELS, "INVALID": "Invalid answer"}
+LABEL_CODES = {label.casefold(): code for code, label in CLASS_LABELS.items()}
+LABEL_CODES["both a false alam and a miss"] = "D"
 
 
 def read_rows(path):
@@ -110,7 +112,10 @@ def summarize(predictions, labels):
         "invalid_answers": invalid,
         "invalid_rate": divide(invalid, total),
         "confusion_matrix": {
-            truth: {answer: counts[truth, answer] for answer in PREDICTION_COLUMNS}
+            CLASS_LABELS[truth]: {
+                PREDICTION_LABELS[answer]: counts[truth, answer]
+                for answer in PREDICTION_COLUMNS
+            }
             for truth in CLASSES
         },
         "by_class": {code: positive_metrics(counts, {code}) for code in CLASSES},
@@ -126,13 +131,15 @@ def print_summary(summary):
     print(f"Samples: {summary['samples']}")
     print(f"Accuracy: {percent(summary['accuracy'])}")
     print(f"Invalid: {summary['invalid_answers']} ({percent(summary['invalid_rate'])})")
-    print("Truth\\Pred", *PREDICTION_COLUMNS, sep="\t")
+    column_labels = [PREDICTION_LABELS[code] for code in PREDICTION_COLUMNS]
+    print("Truth\\Pred", *column_labels, sep="\t")
     for truth, row in summary["confusion_matrix"].items():
-        print(truth, *(row[answer] for answer in PREDICTION_COLUMNS), sep="\t")
+        print(truth, *(row[label] for label in column_labels), sep="\t")
     print("Class\tSupport\tPrecision\tRecall\tF1")
     rows = {**summary["by_class"], "false_alarm": summary["false_alarm"], "miss": summary["miss"]}
     for name, row in rows.items():
-        print(name, row["support"], *(percent(row[key]) for key in ("precision", "recall", "f1")), sep="\t")
+        print(CLASS_LABELS.get(name, name), row["support"],
+              *(percent(row[key]) for key in ("precision", "recall", "f1")), sep="\t")
 
 
 def main():
