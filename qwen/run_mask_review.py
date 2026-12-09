@@ -5,7 +5,13 @@ from pathlib import Path
 import random
 import sys
 
-from mask_review_localization import decode_localization, localization_prompt
+from mask_review_localization import (
+    ERROR_TYPES,
+    decode_followup,
+    decode_localization,
+    localization_followup,
+    localization_prompt,
+)
 from score_localization import DEFAULT_GROUND_TRUTH_ROOT, load_reference_locations, score_and_visualize
 from score_mask_review import (
     CLASS_LABELS,
@@ -72,12 +78,33 @@ def format_choices(choices):
     return "\n".join(f"{letter}. {CLASS_LABELS[code]}" for letter, code in choices.items())
 
 
+def chat_answers(model, conversations, sampling):
+    responses = model.chat(
+        conversations,
+        sampling_params=sampling,
+        chat_template_kwargs={"enable_thinking": False},
+        use_tqdm=False,
+    )
+    if len(responses) != len(conversations):
+        raise RuntimeError(f"Expected {len(conversations)} model responses, got {len(responses)}")
+    return [response.outputs[0].text for response in responses]
+
+
+def save_locations(row, locations, valid):
+    row["localization_valid"] = valid
+    row.pop("localization", None)
+    if locations:
+        row["localization"] = locations
+
+
 def run_model(args, rows):
     prompt = MASK_REVIEW_PROMPT.replace("<image>", "").strip()
     original_choices = format_choices(dict(zip(CLASSES, CLASSES)))
     if prompt.count(original_choices) != 1:
         raise ValueError("Mask review prompt must contain the canonical A/B/C/D choices once")
-    if args.localization != "none":
+    direct_localization = args.localization != "none" and args.question_style == "direct"
+    two_stage = args.question_style == "two-stage"
+    if direct_localization:
         prompt = localization_prompt(prompt, args.localization)
 
     try:
@@ -94,7 +121,7 @@ def run_model(args, rows):
     print(
         f"Model: {args.model_path} | CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES', '(unset)')} "
         f"| tensor parallel size={args.tensor_parallel_size} | shuffle seed={args.shuffle_seed} "
-        f"| localization={args.localization}",
+        f"| localization={args.localization} | question style={args.question_style}",
         flush=True,
     )
     model = LLM(
@@ -103,7 +130,8 @@ def run_model(args, rows):
         max_model_len=args.max_model_len,
         limit_mm_per_prompt={"image": 2, "video": 0},
     )
-    sampling = SamplingParams(temperature=0.0, max_tokens=8 if args.localization == "none" else 128)
+    location_sampling = SamplingParams(temperature=0.0, max_tokens=128)
+    first_sampling = location_sampling if direct_localization else SamplingParams(temperature=0.0, max_tokens=8)
 
     for start in range(0, len(rows), args.batch_size):
         batch = rows[start : start + args.batch_size]
@@ -112,27 +140,36 @@ def run_model(args, rows):
             make_conversation(row, args.data_root, prompt.replace(original_choices, format_choices(choices), 1))
             for row, choices in zip(batch, choice_maps)
         ]
-        responses = model.chat(
-            conversations,
-            sampling_params=sampling,
-            chat_template_kwargs={"enable_thinking": False},
-            use_tqdm=False,
-        )
-        if len(responses) != len(batch):
-            raise RuntimeError(f"Expected {len(batch)} model responses, got {len(responses)}")
-        for row, choices, response in zip(batch, choice_maps, responses):
-            raw_answer = response.outputs[0].text
+        first_answers = chat_answers(model, conversations, first_sampling)
+        followup_rows = []
+        followup_conversations = []
+        for row, choices, conversation, raw_answer in zip(batch, choice_maps, conversations, first_answers):
             row["raw_ans"] = raw_answer
             row["choice_map"] = {letter: CLASS_LABELS[code] for letter, code in choices.items()}
-            if args.localization == "none":
-                row["ans"] = choices.get(parse_answer(raw_answer), "INVALID")
-            else:
+            if direct_localization:
                 answer, locations, valid = decode_localization(raw_answer, choices, args.localization)
                 row["ans"] = answer
-                row["localization_valid"] = valid
-                row.pop("localization", None)
-                if locations:
-                    row["localization"] = locations
+                save_locations(row, locations, valid)
+                continue
+
+            answer = choices.get(parse_answer(raw_answer), "INVALID")
+            row["ans"] = answer
+            if two_stage:
+                save_locations(row, {}, answer == "A")
+                row.pop("raw_localization", None)
+                if ERROR_TYPES.get(answer):
+                    followup_rows.append(row)
+                    followup_conversations.append(conversation + [
+                        {"role": "assistant", "content": raw_answer.strip()},
+                        {"role": "user", "content": localization_followup(answer, args.localization)},
+                    ])
+
+        if followup_conversations:
+            followup_answers = chat_answers(model, followup_conversations, location_sampling)
+            for row, raw_answer in zip(followup_rows, followup_answers):
+                row["raw_localization"] = raw_answer
+                locations, valid = decode_followup(raw_answer, row["ans"], args.localization)
+                save_locations(row, locations, valid)
         print(f"Processed {start + len(batch)}/{len(rows)}", flush=True)
 
 
@@ -144,7 +181,7 @@ def main():
     parser.add_argument("--labels", type=Path, default=DEFAULT_LABELS)
     parser.add_argument("--ground-truth-root", type=Path, default=DEFAULT_GROUND_TRUTH_ROOT,
                         help="MVTec-AD root used for localization scoring and visualizations")
-    parser.add_argument("--out-dir", type=Path, help="Defaults to outputs/shuffled or outputs/localization_<mode>")
+    parser.add_argument("--out-dir", type=Path, help="Output directory, defaults based on localization and question style")
     parser.add_argument("--batch-size", type=positive_int, default=8)
     parser.add_argument("--tensor-parallel-size", type=positive_int, default=2, help="Number of GPUs (default: 2)")
     parser.add_argument("--gpus", type=gpu_list, help="Comma-separated GPU indices or UUIDs, e.g. 2,3")
@@ -156,8 +193,17 @@ def main():
         default="none",
         help="Add one normalized box or 3x3 grid cell per predicted error type",
     )
+    parser.add_argument(
+        "--question-style",
+        choices=("direct", "two-stage"),
+        default="direct",
+        help="Ask for classification and location together, or ask for location in a follow-up",
+    )
     parser.add_argument("--limit", type=positive_int, help="Evaluate the first N rows for a smoke run")
     args = parser.parse_args()
+
+    if args.question_style == "two-stage" and args.localization == "none":
+        parser.error("--question-style two-stage requires --localization bbox or grid")
 
     if args.gpus is not None:
         if len(args.gpus) < args.tensor_parallel_size:
@@ -170,6 +216,8 @@ def main():
         parser.error(f"Local model config not found at {model_config}")
     input_path = args.input or args.data_root / "question_musc.jsonl"
     output_name = "shuffled" if args.localization == "none" else f"localization_{args.localization}"
+    if args.question_style == "two-stage":
+        output_name += "_two_stage"
     out_dir = args.out_dir or Path(__file__).resolve().parent / "outputs" / output_name
     predictions_path = out_dir / "qwen_mvtec_musc_predictions.json"
     metrics_path = out_dir / "qwen_mvtec_musc_metrics.json"
@@ -189,6 +237,9 @@ def main():
         localization = score_and_visualize(
             args.localization, samples, labels, references, args.data_root, out_dir, find_image
         )
+        localization["question_style"] = args.question_style
+        if args.question_style == "two-stage":
+            localization["followup_samples"] = sum("raw_localization" in row for row in rows)
         summary["localization"] = localization
         write_json(predictions_path, rows)
         accuracy = localization["accuracy"]

@@ -1,7 +1,7 @@
 import json
 import re
 
-from score_mask_review import parse_answer
+from score_mask_review import CLASS_LABELS, parse_answer
 
 
 ERROR_TYPES = {
@@ -23,6 +23,10 @@ LOCATION_INSTRUCTIONS = {
         "Represent each location as the integer cell containing the center of the affected region."
     ),
 }
+ERROR_LOCATION_REQUESTS = {
+    "false_alarm": 'Put the location of a falsely marked region in "false_alarm".',
+    "miss": 'Put the location of a missed defect in "miss".',
+}
 
 
 def localization_prompt(prompt, mode):
@@ -38,6 +42,17 @@ def localization_prompt(prompt, mode):
     )
 
 
+def localization_followup(answer, mode):
+    requests = " ".join(ERROR_LOCATION_REQUESTS[kind] for kind in ERROR_TYPES[answer])
+    return (
+        f'You selected "{CLASS_LABELS[answer]}". Using the same original image and prediction mask, '
+        f"locate the error types you identified. {requests} "
+        "For each requested type, select the clearest region of that type. "
+        "Reply with one JSON object containing only the requested location fields.\n\n"
+        + LOCATION_INSTRUCTIONS[mode]
+    )
+
+
 def valid_location(value, mode):
     if mode == "grid":
         return type(value) is int and 1 <= value <= 9
@@ -47,22 +62,38 @@ def valid_location(value, mode):
     return 0 <= x_min < x_max <= 1000 and 0 <= y_min < y_max <= 1000
 
 
-def decode_localization(raw_answer, choices, mode):
+def parse_localization_reply(raw_answer):
     text = raw_answer.strip()
     if fenced := re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text, flags=re.IGNORECASE | re.DOTALL):
         text = fenced[1]
     try:
-        result = json.loads(text)
+        return text, json.loads(text)
     except json.JSONDecodeError:
-        return choices.get(parse_answer(text), "INVALID"), {}, False
-    if not isinstance(result, dict):
-        return "INVALID", {}, False
+        return text, None
 
-    answer = choices.get(parse_answer(result.get("choice")), "INVALID")
+
+def extract_locations(result, answer, mode, extra_fields=()):
     expected = ERROR_TYPES.get(answer, ())
     locations = {kind: result[kind] for kind in expected if valid_location(result.get(kind), mode)}
-    valid = answer != "INVALID" and result.keys() == {"choice", *expected} and len(locations) == len(expected)
+    valid = answer in ERROR_TYPES and result.keys() == {*extra_fields, *expected} and len(locations) == len(expected)
+    return locations, valid
+
+
+def decode_localization(raw_answer, choices, mode):
+    text, result = parse_localization_reply(raw_answer)
+    if not isinstance(result, dict):
+        return choices.get(parse_answer(text), "INVALID"), {}, False
+
+    answer = choices.get(parse_answer(result.get("choice")), "INVALID")
+    locations, valid = extract_locations(result, answer, mode, extra_fields=("choice",))
     return answer, locations, valid
+
+
+def decode_followup(raw_answer, answer, mode):
+    _, result = parse_localization_reply(raw_answer)
+    if not isinstance(result, dict):
+        return {}, False
+    return extract_locations(result, answer, mode)
 
 
 def location_summary(rows, mode):
