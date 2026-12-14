@@ -97,18 +97,9 @@ def save_locations(row, locations, valid):
         row["localization"] = locations
 
 
-def run_model(args, rows):
-    prompt = MASK_REVIEW_PROMPT.replace("<image>", "").strip()
-    original_choices = format_choices(dict(zip(CLASSES, CLASSES)))
-    if prompt.count(original_choices) != 1:
-        raise ValueError("Mask review prompt must contain the canonical A/B/C/D choices once")
-    direct_localization = args.localization != "none" and args.question_style == "direct"
-    two_stage = args.question_style == "two-stage"
-    if direct_localization:
-        prompt = localization_prompt(prompt, args.localization)
-
+def load_model(args, image_limit=2):
     try:
-        from vllm import LLM, SamplingParams
+        from vllm import LLM
     except ModuleNotFoundError as error:
         if error.name != "vllm":
             raise
@@ -120,16 +111,35 @@ def run_model(args, rows):
 
     print(
         f"Model: {args.model_path} | CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES', '(unset)')} "
-        f"| tensor parallel size={args.tensor_parallel_size} | shuffle seed={args.shuffle_seed} "
-        f"| localization={args.localization} | question style={args.question_style}",
+        f"| tensor parallel size={args.tensor_parallel_size} | image limit={image_limit}",
         flush=True,
     )
-    model = LLM(
+    return LLM(
         model=str(args.model_path),
         tensor_parallel_size=args.tensor_parallel_size,
         max_model_len=args.max_model_len,
-        limit_mm_per_prompt={"image": 2, "video": 0},
+        limit_mm_per_prompt={"image": image_limit, "video": 0},
     )
+
+
+def run_model(args, rows, model=None, *, reuse_classification=False):
+    prompt = MASK_REVIEW_PROMPT.replace("<image>", "").strip()
+    original_choices = format_choices(dict(zip(CLASSES, CLASSES)))
+    if prompt.count(original_choices) != 1:
+        raise ValueError("Mask review prompt must contain the canonical A/B/C/D choices once")
+    direct_localization = args.localization != "none" and args.question_style == "direct"
+    two_stage = args.question_style == "two-stage"
+    if direct_localization:
+        prompt = localization_prompt(prompt, args.localization)
+    if reuse_classification and not two_stage:
+        raise ValueError("Only two-stage localization can reuse classification answers")
+
+    print(f"Review: localization={args.localization} | question style={args.question_style} "
+          f"| shuffle seed={args.shuffle_seed}", flush=True)
+    if model is None:
+        model = load_model(args)
+    from vllm import SamplingParams
+
     location_sampling = SamplingParams(temperature=0.0, max_tokens=128)
     first_sampling = location_sampling if direct_localization else SamplingParams(temperature=0.0, max_tokens=8)
 
@@ -140,12 +150,19 @@ def run_model(args, rows):
             make_conversation(row, args.data_root, prompt.replace(original_choices, format_choices(choices), 1))
             for row, choices in zip(batch, choice_maps)
         ]
-        first_answers = chat_answers(model, conversations, first_sampling)
+        if reuse_classification:
+            # Both follow-up modes use the same first-turn prompt and shuffled options.
+            first_answers = [row["raw_ans"] for row in batch]
+        else:
+            first_answers = chat_answers(model, conversations, first_sampling)
         followup_rows = []
         followup_conversations = []
         for row, choices, conversation, raw_answer in zip(batch, choice_maps, conversations, first_answers):
             row["raw_ans"] = raw_answer
-            row["choice_map"] = {letter: CLASS_LABELS[code] for letter, code in choices.items()}
+            choice_map = {letter: CLASS_LABELS[code] for letter, code in choices.items()}
+            if reuse_classification and row["choice_map"] != choice_map:
+                raise ValueError(f"First-turn choices changed for {row['origin_path']}")
+            row["choice_map"] = choice_map
             if direct_localization:
                 answer, locations, valid = decode_localization(raw_answer, choices, args.localization)
                 row["ans"] = answer
@@ -173,20 +190,25 @@ def run_model(args, rows):
         print(f"Processed {start + len(batch)}/{len(rows)}", flush=True)
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Run and score Qwen3.8-27B-FP8 on MVTec + MuSc.")
-    parser.add_argument("--model-path", type=Path, default=DEFAULT_MODEL)
+def add_data_arguments(parser):
     parser.add_argument("--data-root", type=Path, default=DATA_ROOT)
     parser.add_argument("--input", type=Path, help="Defaults to DATA_ROOT/question_musc.jsonl")
     parser.add_argument("--labels", type=Path, default=DEFAULT_LABELS)
     parser.add_argument("--ground-truth-root", type=Path, default=DEFAULT_GROUND_TRUTH_ROOT,
                         help="MVTec-AD root used for localization scoring and visualizations")
-    parser.add_argument("--out-dir", type=Path, help="Output directory, defaults based on localization and question style")
     parser.add_argument("--batch-size", type=positive_int, default=8)
-    parser.add_argument("--tensor-parallel-size", type=positive_int, default=2, help="Number of GPUs (default: 2)")
-    parser.add_argument("--gpus", type=gpu_list, help="Comma-separated GPU indices or UUIDs, e.g. 2,3")
     parser.add_argument("--max-model-len", type=positive_int, default=8192)
     parser.add_argument("--shuffle-seed", type=int, default=42, help="Seed for per-sample choice shuffling")
+    parser.add_argument("--limit", type=positive_int, help="Evaluate the first N rows for a smoke run")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Run and score Qwen on MVTec + MuSc.")
+    parser.add_argument("--model-path", type=Path, default=DEFAULT_MODEL)
+    add_data_arguments(parser)
+    parser.add_argument("--out-dir", type=Path, help="Output directory, defaults based on localization and question style")
+    parser.add_argument("--tensor-parallel-size", type=positive_int, default=2, help="Number of GPUs (default: 2)")
+    parser.add_argument("--gpus", type=gpu_list, help="Comma-separated GPU indices or UUIDs, e.g. 2,3")
     parser.add_argument(
         "--localization",
         choices=("none", "bbox", "grid"),
@@ -199,7 +221,6 @@ def main():
         default="direct",
         help="Ask for classification and location together, or ask for location in a follow-up",
     )
-    parser.add_argument("--limit", type=positive_int, help="Evaluate the first N rows for a smoke run")
     args = parser.parse_args()
 
     if args.question_style == "two-stage" and args.localization == "none":
@@ -215,10 +236,7 @@ def main():
     if not model_config.is_file():
         parser.error(f"Local model config not found at {model_config}")
     input_path = args.input or args.data_root / "question_musc.jsonl"
-    output_name = "shuffled" if args.localization == "none" else f"localization_{args.localization}"
-    if args.question_style == "two-stage":
-        output_name += "_two_stage"
-    out_dir = args.out_dir or Path(__file__).resolve().parent / "outputs" / output_name
+    out_dir = args.out_dir or Path(__file__).resolve().parent / "outputs" / review_name(args)
     predictions_path = out_dir / "qwen_mvtec_musc_predictions.json"
     metrics_path = out_dir / "qwen_mvtec_musc_metrics.json"
     outputs = {predictions_path.resolve(), metrics_path.resolve()}
@@ -227,10 +245,23 @@ def main():
     rows = read_rows(input_path)[: args.limit]
     samples = index_rows(rows)
     labels = match_labels(samples, read_rows(args.labels), allow_subset=args.limit is not None)
+    references = None
     if args.localization != "none":
         references = load_reference_locations(samples, labels, args.data_root, args.ground_truth_root)
 
     run_model(args, rows)
+    save_review(args, samples, labels, references, out_dir)
+
+
+def review_name(args):
+    name = "shuffled" if args.localization == "none" else f"localization_{args.localization}"
+    return name + ("_two_stage" if args.question_style == "two-stage" else "")
+
+
+def save_review(args, samples, labels, references, out_dir):
+    rows = list(samples.values())
+    predictions_path = out_dir / "qwen_mvtec_musc_predictions.json"
+    metrics_path = out_dir / "qwen_mvtec_musc_metrics.json"
     write_json(predictions_path, rows)
     summary = summarize(samples, labels)
     if args.localization != "none":
@@ -253,6 +284,7 @@ def main():
     print_summary(summary)
     print(f"Predictions: {predictions_path}")
     print(f"Metrics: {metrics_path}")
+    return summary
 
 
 if __name__ == "__main__":
