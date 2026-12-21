@@ -6,6 +6,11 @@ if [[ "${CONDA_DEFAULT_ENV:-}" != qwen38-gpu ]]; then
     conda activate qwen38-gpu
 fi
 
+suite="$(dirname -- "$0")/run_suite.py"
+if [[ "${1:-}" == --visualize ]]; then
+    exec python -u "$suite" "$@"
+fi
+
 compat="${CONDA_PREFIX:?Activate qwen38-gpu first}/cuda-compat"
 if [[ -f "$compat/libcuda.so.1" ]]; then
     export VLLM_ENABLE_CUDA_COMPATIBILITY=1
@@ -15,4 +20,4 @@ fi
 export VLLM_USE_FLASHINFER_SAMPLER=0
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 
-exec python -u "$(dirname -- "$0")/run_suite.py" --gpus 2,3 --four-class-bbox "$@"
+exec python -u "$suite" --gpus 2,3 --four-class-bbox "$@"

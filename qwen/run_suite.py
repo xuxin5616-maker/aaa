@@ -163,6 +163,8 @@ def main():
                         help="Shared GPU indices, e.g. 2,3. Models run sequentially.")
     action.add_argument("--summarize", type=Path, metavar="RUN_DIR",
                         help="Rebuild the previous run's four-class tables without GPUs")
+    action.add_argument("--visualize", type=Path, metavar="RUN_DIR",
+                        help="Render triptychs from saved --four-class-bbox predictions without GPUs")
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--four-class-only", action="store_true",
                        help="Run just the original image + mask A/B/C/D task, without zero-shot or localization")
@@ -173,9 +175,13 @@ def main():
                         help="Reuse matching classification-only predictions in --four-class-bbox")
     parser.add_argument("--out-dir", type=Path, help="New run directory, default qwen/outputs/compare_<timestamp>")
     args = parser.parse_args()
-    if args.reuse is not None and (not args.four_class_bbox or args.summarize is not None
+    if args.reuse is not None and (not args.four_class_bbox or args.gpus is None
                                   or not (args.reuse / "run.json").is_file()):
         parser.error("--reuse requires --four-class-bbox, --gpus and a prior suite directory with run.json")
+    if args.visualize is not None:
+        from bbox_gallery import render_run
+        render_run(args.visualize)
+        return
     if args.summarize is not None:
         config = args.summarize / "run.json"
         run = json.loads(config.read_text(encoding="utf-8")) if config.is_file() else {}
@@ -211,6 +217,9 @@ def main():
     run_workers(args, images, rows, labels)
     if args.four_class_bbox:
         write_overall_matrices(args.out_dir, args.models)
+        # Load only saved predictions after the last model worker releases its GPUs.
+        from bbox_gallery import render_run
+        render_run(args.out_dir)
     else:
         write_report(args.out_dir, args.models, args.review_models, labels, four_class_only=args.four_class_only)
 

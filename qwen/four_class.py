@@ -108,7 +108,7 @@ th{background:#f4f7fa}strong{color:#05675e}
 </style><body><h1>MVTec · MuSc 过漏检总体混淆矩阵</h1>
 <p>行是真实类别，列是模型预测。A 无过漏检，B 仅过检，C 仅漏检，D 过检与漏检并存。</p>
 <p>每组独立统计全部产品。只按分类答案计数，框的有效性不影响分类。无法解析的分类答案不计入矩阵。</p>
-<p><a href="four_class.csv">下载 CSV</a>　<a href="four_class.json">查看 JSON</a></p>"""]
+<p><a href="bbox.html">查看 BBox 三联图</a>　<a href="four_class.csv">下载 CSV</a>　<a href="four_class.json">查看 JSON</a></p>"""]
     with (out_dir / "four_class.csv").open("w", encoding="utf-8-sig", newline="") as stream:
         writer = csv.writer(stream)
         writer.writerow(["mode", "model", "truth", *(f"pred_{c}" for c in CLASSES)])
