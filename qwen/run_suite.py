@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 
 import run_mask_review as review
-from four_class import write_four_class
+from four_class import four_class_metrics, write_four_class, write_overall_matrices
 from score_localization import load_reference_locations
 from score_mask_review import index_rows, match_labels, read_rows, write_json
 from suite_report import write_report
@@ -22,8 +22,8 @@ MODELS = {
     "9b": CHECKPOINTS / "Qwen3.5-9B",
     "27b": review.DEFAULT_MODEL,
 }
-MODES = (("none", "direct"), ("bbox", "direct"), ("grid", "direct"),
-         ("bbox", "two-stage"), ("grid", "two-stage"))
+DIRECT_BBOX_MODES = (("none", "direct"), ("bbox", "direct"))
+MODES = DIRECT_BBOX_MODES + (("grid", "direct"), ("bbox", "two-stage"), ("grid", "two-stage"))
 
 
 def has_weights(path):
@@ -52,49 +52,94 @@ def check_models(args):
         raise SystemExit("Missing model config or weights:\n" + "\n".join(missing))
 
 
-def run_reviews(args, model, rows, labels, references, out_dir):
-    classified = None
+def reuse_classification(args, tag, rows):
+    """Only reuse completed, matching one-letter predictions from an explicit run."""
+    path = args.reuse / tag / "shuffled" / "qwen_mvtec_musc_predictions.json"
+    if not path.is_file():
+        return None
+    config = json.loads((args.reuse / "run.json").read_text(encoding="utf-8"))
+    if (config.get(f"model_{tag}") != str(getattr(args, f"model_{tag}"))
+            or config.get("data_root") != str(args.data_root)
+            or config.get("shuffle_seed") != args.shuffle_seed):
+        raise ValueError(f"Model, data root or shuffle seed differs in {path}")
+    previous = index_rows(read_rows(path))
+    samples = index_rows(rows)
+    if previous.keys() != samples.keys():
+        raise ValueError(f"Sample keys differ in {path}")
+    for key, row in samples.items():
+        cached = previous[key]
+        choices = review.choice_order(row, args.shuffle_seed)
+        expected_map = {letter: review.CLASS_LABELS[code] for letter, code in choices.items()}
+        answer = choices.get(review.parse_answer(cached["raw_ans"]), "INVALID")
+        if (cached["image"] != row["image"] or cached["choice_map"] != expected_map
+                or cached["ans"] != answer):
+            raise ValueError(f"Incompatible prediction at {key} in {path}")
+    print(f"Reusing {len(rows)} classification predictions from {path}", flush=True)
+    return [previous[key] for key in samples]
+
+
+def run_reviews(args, model, rows, labels, references, out_dir, classified=None):
     reports = {}
-    for mode, style in (MODES[:1] if args.four_class_only else MODES):
+    modes = MODES[:1] if args.four_class_only else MODES
+    if args.four_class_bbox:
+        modes = DIRECT_BBOX_MODES
+    for mode, style in modes:
         args.localization, args.question_style = mode, style
         reuse = style == "two-stage"
-        # Keep independent prediction and visualization fields for each experiment.
-        batch_rows = [row.copy() for row in (classified if reuse else rows)]
-        review.run_model(args, batch_rows, model, reuse_classification=reuse)
+        if mode == "none" and classified is not None:
+            batch_rows = classified
+        else:
+            # Direct BBox always gets a fresh request, never the first experiment's answer.
+            batch_rows = [row.copy() for row in (classified if reuse else rows)]
+            review.run_model(args, batch_rows, model, reuse_classification=reuse)
         if mode == "none":
             classified = batch_rows
         name = review.review_name(args)
+        if args.four_class_bbox:
+            write_json(out_dir / name / "qwen_mvtec_musc_predictions.json", batch_rows)
+            metrics = four_class_metrics(index_rows(batch_rows), labels)
+            reports[name] = metrics["confusion_matrix"]
+            if metrics["invalid_answers"]:
+                print(f"{out_dir.name}/{name}: {metrics['invalid_answers']} invalid answers "
+                      "excluded from the 4x4 matrix.", flush=True)
+            continue
         reports[name] = review.save_review(
             args, index_rows(batch_rows), labels, references, out_dir / name
         )
     write_json(out_dir / "reviews.json", reports)
 
 
-def worker(args, tag, images, rows=None, labels=None, references=None):
+def worker(args, tag, images, rows=None, labels=None, references=None, classified=None):
     # Set visibility before importing vLLM. Each model lives in its own process.
     os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
     os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(args.gpus)
     args.tensor_parallel_size = len(args.gpus)
     args.model_path = getattr(args, f"model_{tag}")
+    # An older suite process may still be spawning the next model during an update.
+    args.four_class_bbox = getattr(args, "four_class_bbox", False)
     out_dir = args.out_dir / tag
     model = review.load_model(args, image_limit=2 if rows is not None else 1)
-    if not args.four_class_only:
+    if not (args.four_class_only or args.four_class_bbox):
         run_zero_shot(args, model, images, out_dir / "zero_shot_v0")
     if rows is not None:
-        run_reviews(args, model, rows, labels, references, out_dir)
+        run_reviews(args, model, rows, labels, references, out_dir, classified)
 
 
 def run_workers(args, images, rows, labels):
     spawn = multiprocessing.get_context("spawn")
     # Compute the ground-truth boxes once for the whole comparison.
     references = None
-    if not args.four_class_only:
+    if not args.review_only:
         references = load_reference_locations(
             index_rows(rows), labels, args.data_root, args.ground_truth_root
         )
+    # Validate any cached responses before loading the first model.
+    cached = {}
+    if args.reuse is not None:
+        cached = {tag: reuse_classification(args, tag, rows) for tag in args.review_models}
     # Each process releases its weights and KV cache before the next model starts.
     for tag in args.models:
-        extra = (rows, labels, references) if tag in args.review_models else ()
+        extra = (rows, labels, references, cached.get(tag)) if tag in args.review_models else ()
         job = spawn.Process(name=f"Qwen-{tag}", target=worker, args=(args, tag, images, *extra))
         job.start()
         job.join()
@@ -117,21 +162,38 @@ def main():
     action.add_argument("--gpus", type=review.gpu_list,
                         help="Shared GPU indices, e.g. 2,3. Models run sequentially.")
     action.add_argument("--summarize", type=Path, metavar="RUN_DIR",
-                        help="Rebuild four-class tables from a previous mask_review_comparison.csv without GPUs")
-    parser.add_argument("--four-class-only", action="store_true",
-                        help="Run just the original image + mask A/B/C/D task, without zero-shot or localization")
+                        help="Rebuild the previous run's four-class tables without GPUs")
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--four-class-only", action="store_true",
+                       help="Run just the original image + mask A/B/C/D task, without zero-shot or localization")
+    scope.add_argument("--four-class-bbox", action="store_true",
+                       help="Compare classification alone with single-turn classification + BBox. "
+                            "Default models: 7b 8b 9b 27b. Report only overall 4x4 matrices.")
+    parser.add_argument("--reuse", type=Path, metavar="RUN_DIR",
+                        help="Reuse matching classification-only predictions in --four-class-bbox")
     parser.add_argument("--out-dir", type=Path, help="New run directory, default qwen/outputs/compare_<timestamp>")
     args = parser.parse_args()
+    if args.reuse is not None and (not args.four_class_bbox or args.summarize is not None
+                                  or not (args.reuse / "run.json").is_file()):
+        parser.error("--reuse requires --four-class-bbox, --gpus and a prior suite directory with run.json")
     if args.summarize is not None:
-        write_four_class(args.summarize)
+        config = args.summarize / "run.json"
+        run = json.loads(config.read_text(encoding="utf-8")) if config.is_file() else {}
+        if run.get("four_class_bbox"):
+            write_overall_matrices(args.summarize, run["models"])
+        else:
+            write_four_class(args.summarize)
         return
+    args.review_only = args.four_class_only or args.four_class_bbox
+    if args.four_class_bbox and args.models is None:
+        args.models = ["7b", "8b", "9b", "27b"]
     if args.four_class_only and args.models is None:
         args.models = ["7b", "8b", "9b"]
     args.review_models = args.models or ["9b"]
     args.models = args.models or ["9b", "27b"]
     args.input = args.input or args.data_root / "question_musc.jsonl"
     rows = read_rows(args.input)[:args.limit]
-    images = [] if args.four_class_only else image_samples(rows)
+    images = [] if args.review_only else image_samples(rows)
     labels = match_labels(index_rows(rows), read_rows(args.labels), allow_subset=args.limit is not None)
     check_models(args)
     if args.out_dir is None:
@@ -147,7 +209,10 @@ def main():
         "prompts_v0": {name: PROMPTS[name] for name in sorted({r["subset"] for r in images})},
     })
     run_workers(args, images, rows, labels)
-    write_report(args.out_dir, args.models, args.review_models, labels, four_class_only=args.four_class_only)
+    if args.four_class_bbox:
+        write_overall_matrices(args.out_dir, args.models)
+    else:
+        write_report(args.out_dir, args.models, args.review_models, labels, four_class_only=args.four_class_only)
 
 
 if __name__ == "__main__":

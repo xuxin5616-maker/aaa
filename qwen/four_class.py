@@ -1,6 +1,7 @@
 """Four-class MuSc review tables for a complete run or a saved comparison CSV."""
 
 import csv
+import json
 from collections import defaultdict
 from html import escape
 
@@ -78,6 +79,57 @@ def collect_tables(path):
 
 def percent(value):
     return "—" if value is None else f"{value:.2%}"
+
+
+def write_overall_matrices(out_dir, tags):
+    """Compare the two independent direct prompts without pooling their samples."""
+    matrices = {
+        tag: json.loads((out_dir / tag / "reviews.json").read_text(encoding="utf-8"))
+        for tag in tags
+    }
+    modes = {"shuffled": "仅四分类", "localization_bbox": "四分类 + BBox 定位"}
+    for tag, report in matrices.items():
+        if report.keys() != modes.keys():
+            raise ValueError(f"Expected classification and single-turn BBox matrices for {tag}")
+    write_json(out_dir / "four_class.json", matrices)
+    html = ["""<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MuSc 过漏检总体混淆矩阵</title>
+<style>
+body{max-width:1280px;margin:32px auto;padding:0 18px;color:#17304a;font:15px/1.5 system-ui,sans-serif}
+h1{font-size:25px}h2{font-size:19px;margin:28px 0 10px}a{color:#05675e}
+section{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px}
+table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
+caption{background:#203c54;color:white;font-weight:600;padding:8px}
+td,th{border:1px solid #d7dfe6;text-align:center;padding:7px 4px}
+th{background:#f4f7fa}strong{color:#05675e}
+@media(max-width:1060px){section{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:560px){section{grid-template-columns:1fr}}
+</style><body><h1>MVTec · MuSc 过漏检总体混淆矩阵</h1>
+<p>行是真实类别，列是模型预测。A 无过漏检，B 仅过检，C 仅漏检，D 过检与漏检并存。</p>
+<p>每组独立统计全部产品。只按分类答案计数，框的有效性不影响分类。无法解析的分类答案不计入矩阵。</p>
+<p><a href="four_class.csv">下载 CSV</a>　<a href="four_class.json">查看 JSON</a></p>"""]
+    with (out_dir / "four_class.csv").open("w", encoding="utf-8-sig", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["mode", "model", "truth", *(f"pred_{c}" for c in CLASSES)])
+        for mode, title in modes.items():
+            html.append(f"<h2>{title}</h2><section>")
+            for tag, report in matrices.items():
+                html.append(f"<table><caption>{escape(tag.upper())}</caption><thead><tr><th>真 / 预测</th>"
+                            + "".join(f'<th scope="col">{c}</th>' for c in CLASSES) + "</tr></thead><tbody>")
+                for truth in CLASSES:
+                    row = report[mode][truth]
+                    writer.writerow([mode, tag, truth, *(row[c] for c in CLASSES)])
+                    html.append(f'<tr><th scope="row">{truth}</th>')
+                    for pred in CLASSES:
+                        value = int(row[pred])
+                        html.append(f"<td><strong>{value}</strong></td>" if truth == pred else f"<td>{value}</td>")
+                    html.append("</tr>")
+                html.append("</tbody></table>")
+            html.append("</section>")
+    path = out_dir / "four_class.html"
+    path.write_text("\n".join([*html, "</body></html>"]), encoding="utf-8")
+    print(f"Overall four-class matrices: {path}", flush=True)
 
 
 def write_four_class(out_dir):
