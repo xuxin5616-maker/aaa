@@ -109,6 +109,11 @@ th{background:#f4f7fa}strong{color:#05675e}
 <p>行是真实类别，列是模型预测。A 无过漏检，B 仅过检，C 仅漏检，D 过检与漏检并存。</p>
 <p>每组独立统计全部产品。只按分类答案计数，框的有效性不影响分类。无法解析的分类答案不计入矩阵。</p>
 <p><a href="bbox.html">查看 BBox 三联图</a>　<a href="four_class.csv">下载 CSV</a>　<a href="four_class.json">查看 JSON</a></p>"""]
+    repair_path = out_dir / "repair.json"
+    if repair_path.is_file():
+        info = json.loads(repair_path.read_text(encoding="utf-8"))
+        html.append(f'<p>9B 的 BBox 组重新解析了原回答，其中 {int(info["retried"])} 条使用 JSON 格式约束补跑。'
+                    '其他组保留原预测。<a href="repair.json">查看修复记录</a></p>')
     with (out_dir / "four_class.csv").open("w", encoding="utf-8-sig", newline="") as stream:
         writer = csv.writer(stream)
         writer.writerow(["mode", "model", "truth", *(f"pred_{c}" for c in CLASSES)])

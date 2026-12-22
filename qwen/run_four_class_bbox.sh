@@ -20,4 +20,9 @@ fi
 export VLLM_USE_FLASHINFER_SAMPLER=0
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 
+if [[ "${1:-}" == --repair-9b ]]; then
+    shift
+    exec python -u "$(dirname -- "$0")/repair_9b.py" --gpus 2,3 "$@"
+fi
+
 exec python -u "$suite" --gpus 2,3 --four-class-bbox "$@"
