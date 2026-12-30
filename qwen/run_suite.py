@@ -4,7 +4,7 @@ import argparse
 import json
 import multiprocessing
 import os
-from datetime import datetime
+from itertools import count
 from pathlib import Path
 
 import run_mask_review as review
@@ -24,6 +24,34 @@ MODELS = {
 }
 DIRECT_BBOX_MODES = (("none", "direct"), ("bbox", "direct"))
 MODES = DIRECT_BBOX_MODES + (("grid", "direct"), ("bbox", "two-stage"), ("grid", "two-stage"))
+OUTPUTS = Path(__file__).resolve().parent / "outputs"
+
+
+def run_name(args):
+    models = "_".join(args.models)
+    if args.four_class_bbox:
+        name = f"mvtec_musc_4class_vs_4class_with_bbox_{models}"
+    elif args.four_class_only:
+        name = f"mvtec_musc_4class_{models}"
+    else:
+        name = f"mvtec_zero_shot_v0_{models}_musc_review_{'_'.join(args.review_models)}"
+    if args.limit is not None:
+        name += f"_limit{args.limit}"
+    return name
+
+
+def create_run_dir(args):
+    if args.out_dir is not None:
+        args.out_dir.mkdir(parents=True)
+        return args.out_dir
+    name = run_name(args)
+    for version in count(1):
+        path = OUTPUTS / (name if version == 1 else f"{name}_v{version}")
+        try:
+            path.mkdir(parents=True)
+        except FileExistsError:
+            continue
+        return path
 
 
 def has_weights(path):
@@ -173,7 +201,9 @@ def main():
                             "Default models: 7b 8b 9b 27b. Report only overall 4x4 matrices.")
     parser.add_argument("--reuse", type=Path, metavar="RUN_DIR",
                         help="Reuse matching classification-only predictions in --four-class-bbox")
-    parser.add_argument("--out-dir", type=Path, help="New run directory, default qwen/outputs/compare_<timestamp>")
+    parser.add_argument("--out-dir", type=Path,
+                        help="New directory. Defaults to dataset, task and models under qwen/outputs, "
+                             "with _v2, _v3, etc. for repeated experiments.")
     args = parser.parse_args()
     if args.reuse is not None and (not args.four_class_bbox or args.gpus is None
                                   or not (args.reuse / "run.json").is_file()):
@@ -202,12 +232,10 @@ def main():
     images = [] if args.review_only else image_samples(rows)
     labels = match_labels(index_rows(rows), read_rows(args.labels), allow_subset=args.limit is not None)
     check_models(args)
-    if args.out_dir is None:
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        args.out_dir = Path(__file__).resolve().parent / "outputs" / f"compare_{stamp}"
-    if args.out_dir.exists():
+    try:
+        args.out_dir = create_run_dir(args)
+    except FileExistsError:
         parser.error(f"Output directory already exists: {args.out_dir}. Choose a new directory.")
-    args.out_dir.mkdir(parents=True)
     print(f"Run: {args.out_dir} | {len({r['origin_path'] for r in rows})} images, {len(rows)} masks", flush=True)
     print(f"Models: {' -> '.join(args.models)} | GPUs: {','.join(args.gpus)}", flush=True)
     write_json(args.out_dir / "run.json", {

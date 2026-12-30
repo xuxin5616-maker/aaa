@@ -24,13 +24,25 @@ MAX_TOKENS = 512
 
 def select_run(directory):
     root = Path(__file__).resolve().parent / "outputs"
-    candidates = [directory] if directory else sorted(root.glob("compare_*"), reverse=True)
-    for path in candidates:
-        config = path / "run.json"
+    if directory is not None:
+        configs = [directory / "run.json"]
+    else:
+        # Both historical compare_* runs and descriptive names use a top-level run.json.
+        configs = sorted(root.glob("*/run.json"),
+                         key=lambda p: (p.stat().st_mtime_ns, p.parent.name), reverse=True)
+    for config in configs:
         if not config.is_file():
             continue
-        run = json.loads(config.read_text(encoding="utf-8"))
-        if not run.get("four_class_bbox") or run.get("repair_source") or set(run["models"]) != set(TAGS):
+        path = config.parent
+        try:
+            run = json.loads(config.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            if directory is not None:
+                raise
+            continue
+        if not isinstance(run, dict) or not run.get("four_class_bbox") or run.get("repair_source"):
+            continue
+        if set(run.get("models") or ()) != set(TAGS):
             continue
         if directory is None and run.get("limit") is not None:
             continue
