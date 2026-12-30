@@ -118,10 +118,11 @@ def write_visualization(path, image, prediction, truth):
     canvas.save(path)
 
 
-def score_and_visualize(mode, samples, labels, references, data_root, out_dir, find_image):
-    visualizations = out_dir / "visualizations"
-    visualizations.mkdir(parents=True, exist_ok=True)
-    run_dir = Path(mkdtemp(prefix="run_", dir=visualizations))
+def score_and_visualize(mode, samples, labels, references, data_root, out_dir, find_image, *, visualize=True):
+    if visualize:
+        visualizations = out_dir / "visualizations"
+        visualizations.mkdir(parents=True, exist_ok=True)
+        run_dir = Path(mkdtemp(prefix="run_", dir=visualizations))
     metrics = location_summary(samples.values(), mode)
     for kind in ERROR_TYPES["D"]:
         metrics[kind].update(support=0, localized_on_positive=0, hits=0)
@@ -145,6 +146,8 @@ def score_and_visualize(mode, samples, labels, references, data_root, out_dir, f
                     correct = any(bbox_iou(marker, target) >= BBOX_IOU_THRESHOLD for target in positions)
                 metrics[kind]["hits"] += int(correct)
 
+        if not visualize:
+            continue
         with Image.open(find_image(data_root, row["image"])) as source:
             image = source.convert("RGB")
         predicted_mask = read_mask(data_root / row["mask"], image.size)
@@ -164,5 +167,6 @@ def score_and_visualize(mode, samples, labels, references, data_root, out_dir, f
     support = sum(metrics[kind]["support"] for kind in ERROR_TYPES["D"])
     metrics.update(hits=hits, support=support, accuracy=divide(hits, support))
     metrics["criterion"] = "Reference error center in the predicted cell" if mode == "grid" else "IoU >= 0.5 with a reference error box"
-    metrics["visualizations"] = run_dir.relative_to(out_dir).as_posix()
+    if visualize:
+        metrics["visualizations"] = run_dir.relative_to(out_dir).as_posix()
     return metrics

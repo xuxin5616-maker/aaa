@@ -119,6 +119,8 @@ def load_model(args, image_limit=2):
         tensor_parallel_size=args.tensor_parallel_size,
         max_model_len=args.max_model_len,
         limit_mm_per_prompt={"image": image_limit, "video": 0},
+        **({"enforce_eager": True, "max_num_seqs": args.batch_size}
+           if getattr(args, "low_memory", False) else {}),
     )
 
 
@@ -209,6 +211,10 @@ def main():
     parser.add_argument("--out-dir", type=Path, help="Output directory, defaults based on localization and question style")
     parser.add_argument("--tensor-parallel-size", type=positive_int, default=2, help="Number of GPUs (default: 2)")
     parser.add_argument("--gpus", type=gpu_list, help="Comma-separated GPU indices or UUIDs, e.g. 2,3")
+    parser.add_argument("--low-memory", action="store_true",
+                        help="Use eager execution and limit vLLM scheduling to the evaluation batch size")
+    parser.add_argument("--no-visualizations", action="store_true",
+                        help="Compute localization metrics without rendering images")
     parser.add_argument(
         "--localization",
         choices=("none", "bbox", "grid"),
@@ -266,7 +272,8 @@ def save_review(args, samples, labels, references, out_dir):
     summary = summarize(samples, labels)
     if args.localization != "none":
         localization = score_and_visualize(
-            args.localization, samples, labels, references, args.data_root, out_dir, find_image
+            args.localization, samples, labels, references, args.data_root, out_dir, find_image,
+            visualize=not getattr(args, "no_visualizations", False),
         )
         localization["question_style"] = args.question_style
         if args.question_style == "two-stage":
@@ -279,7 +286,8 @@ def save_review(args, samples, labels, references, out_dir):
             f"Localization accuracy: {accuracy_text} ({localization['hits']}/{localization['support']}) "
             f"({localization['criterion']})"
         )
-        print(f"Visualizations: {out_dir / localization['visualizations']}")
+        if "visualizations" in localization:
+            print(f"Visualizations: {out_dir / localization['visualizations']}")
     write_json(metrics_path, summary)
     print_summary(summary)
     print(f"Predictions: {predictions_path}")

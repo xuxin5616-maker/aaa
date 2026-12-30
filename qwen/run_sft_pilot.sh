@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Run from the same server environment as the previous Qwen evaluation.
+set -e
+if [[ "${CONDA_DEFAULT_ENV:-}" != qwen38-gpu ]]; then
+    source "$("${CONDA_EXE:-conda}" info --base)/etc/profile.d/conda.sh"
+    conda activate qwen38-gpu
+fi
+set -uo pipefail
+cd -- "$(dirname -- "$0")/.."
+if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+    exec python qwen/sft_pilot.py --help
+fi
+export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=2
+unset NPROC_PER_NODE NNODES
+export VLLM_USE_FLASHINFER_SAMPLER=0
+compat="$CONDA_PREFIX/cuda-compat"
+if [[ -f "$compat/libcuda.so.1" ]]; then
+    export VLLM_ENABLE_CUDA_COMPATIBILITY=1 VLLM_CUDA_COMPATIBILITY_PATH="$compat"
+    export LD_LIBRARY_PATH="$compat${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+
+# Use the original vLLM Python for evaluation. Install training dependencies
+# only in the separate virtual environment, sharing its CUDA PyTorch wheels.
+if [[ -z "${SFT_PYTHON:-}" ]]; then
+    env_dir="$HOME/.venvs/maskreview-sft"
+    if [[ ! -x "$env_dir/bin/python" ]]; then
+        python -m venv --system-site-packages "$env_dir"
+    fi
+    if [[ ! -f "$env_dir/.ready-4.6.2" ]]; then
+        "$env_dir/bin/python" -m pip install 'ms-swift==4.6.2' 'transformers>=5.2,<5.27' 'qwen-vl-utils>=0.0.14' decord
+        "$env_dir/bin/python" -m swift.cli.main sft --help >/dev/null
+        touch "$env_dir/.ready-4.6.2"
+    fi
+    export SFT_PYTHON="$env_dir/bin/python"
+fi
+exec python -u qwen/sft_pilot.py "$@"
