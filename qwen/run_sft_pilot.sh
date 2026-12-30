@@ -10,8 +10,8 @@ cd -- "$(dirname -- "$0")/.."
 if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
     exec python qwen/sft_pilot.py --help
 fi
-export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=2
-unset NPROC_PER_NODE NNODES
+export CUDA_DEVICE_ORDER=PCI_BUS_ID
+unset NPROC_PER_NODE NNODES NODE_RANK RANK WORLD_SIZE LOCAL_RANK LOCAL_WORLD_SIZE MASTER_ADDR MASTER_PORT
 export VLLM_USE_FLASHINFER_SAMPLER=0
 compat="$CONDA_PREFIX/cuda-compat"
 if [[ -f "$compat/libcuda.so.1" ]]; then
@@ -28,7 +28,7 @@ if [[ -z "${SFT_PYTHON:-}" ]]; then
     fi
     if [[ ! -f "$env_dir/.ready-4.6.2" ]]; then
         "$env_dir/bin/python" -m pip install 'ms-swift==4.6.2' 'transformers>=5.2,<5.27' 'qwen-vl-utils>=0.0.14' decord
-        "$env_dir/bin/python" -m swift.cli.main sft --help >/dev/null
+        CUDA_VISIBLE_DEVICES="" "$env_dir/bin/python" -m swift.cli.main sft --help >/dev/null
         touch "$env_dir/.ready-4.6.2"
     fi
     export SFT_PYTHON="$env_dir/bin/python"

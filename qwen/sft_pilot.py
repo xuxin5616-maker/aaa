@@ -1,4 +1,4 @@
-"""Sequential single-GPU VisA LoRA training and paired MVTec evaluation."""
+"""VisA LoRA training and paired MVTec evaluation, one GPU per model."""
 
 import argparse
 import json
@@ -6,11 +6,14 @@ import os
 import random
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
+from functools import partial
 from itertools import count
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from run_mask_review import DATA_ROOT
+from run_mask_review import DATA_ROOT, gpu_list
 from run_suite import MODELS, OUTPUTS, has_weights
 from score_mask_review import DEFAULT_LABELS, index_rows, match_labels, read_rows, write_json
 from sft_data import ROOT
@@ -22,10 +25,10 @@ SIZES = {"smoke": (16, 4, 8), "pilot": (1024, 128, 300), "full": (None, None, No
 SWIFT = [os.environ.get("SFT_PYTHON", sys.executable), "-m", "swift.cli.main"]
 
 
-def run(*command):
+def run(*command, env=None, log=None):
     command = list(map(str, command))
-    print("\n+", " ".join(command), flush=True)
-    subprocess.run(command, check=True)
+    print("\n+", " ".join(command), file=log, flush=True)
+    subprocess.run(command, check=True, env=env, stdout=log, stderr=subprocess.STDOUT if log else None)
 
 
 def new_directory(name):
@@ -54,10 +57,10 @@ def prepare(root, sizes):
     return data
 
 
-def train(model, data, task, folder, previous=None):
+def train(execute, model, data, task, folder, previous=None):
     # --adapters resumes the parameters but starts a new optimizer and epoch.
     init = ["--adapters", previous] if previous else []
-    run(*SWIFT, "sft", "--model", model, "--tuner_type", "lora", *init,
+    execute(*SWIFT, "sft", "--model", model, "--tuner_type", "lora", *init,
         "--dataset", data / f"train_{task}.jsonl", "--val_dataset", data / f"val_{task}.jsonl",
         "--output_dir", folder, "--add_version", "false", "--seed", SEED,
         "--torch_dtype", "bfloat16", "--bf16", "true", "--attn_impl", "sdpa", "--gradient_checkpointing", "true",
@@ -74,59 +77,100 @@ def train(model, data, task, folder, previous=None):
     return checkpoints[0]
 
 
-def evaluate(model, data, task, output, test_size):
+def evaluate(execute, model, data, task, output, test_size):
     limit = ["--limit", test_size] if test_size else []
-    run(sys.executable, "-u", HERE / "run_mask_review.py", "--model-path", model,
+    execute(sys.executable, "-u", HERE / "run_mask_review.py", "--model-path", model,
         "--input", data / "mvtec_test.json", "--out-dir", output,
         "--tensor-parallel-size", 1, "--batch-size", 2, "--low-memory",
         "--shuffle-seed", SEED, "--question-style", "direct", "--no-visualizations",
         "--localization", "bbox" if task == "bbox" else "none", *limit)
 
 
+def run_one(tag, gpu, root, data, test_size, parallel):
+    # Give each subprocess a private environment. Never switch the parent
+    # process's visible devices while the other model is running.
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES=gpu, PYTHONUNBUFFERED="1")
+    model, dest = MODELS[tag], root / tag
+    dest.mkdir()
+    if parallel:
+        print(f"[{tag}] GPU {gpu} -> cuda:0 | log: {dest / 'run.log'}", flush=True)
+    with ((dest / "run.log").open("w", encoding="utf-8") if parallel else nullcontext()) as log:
+        execute = partial(run, env=env, log=log)
+        previous = None
+        for number, task in enumerate(("class", "bbox"), 1):
+            stage = dest / f"stage{number}"
+            print(f"[{tag} GPU {gpu}] {task}: evaluating base model", flush=True)
+            evaluate(execute, model, data, task, dest / "base" / task, test_size)
+            print(f"[{tag} GPU {gpu}] {task}: training", flush=True)
+            previous = train(execute, model, data, task, stage / "lora", previous)
+            print(f"[{tag} GPU {gpu}] {task}: merging and evaluating", flush=True)
+            with TemporaryDirectory(dir=stage) as tmp:
+                merged = Path(tmp) / "merged"
+                execute(*SWIFT, "export", "--model", model, "--adapters", previous,
+                        "--merge_lora", "true", "--output_dir", merged)
+                evaluate(execute, merged, data, task, stage / task, test_size)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--models", choices=("7b", "9b"), nargs="+", default=["7b", "9b"])
-    parser.add_argument("--size", choices=SIZES, default="pilot", help="Default 1024 train / 128 val / 300 test")
+    parser.add_argument("--size", choices=SIZES, default="full", help="Default: full VisA and MVTec")
+    parser.add_argument("--gpus", type=gpu_list, default="2",
+                        help="One GPU for sequential runs, or one per model in --models order (e.g. 2,7)")
     args = parser.parse_args()
     if len(set(args.models)) != len(args.models):
         parser.error("Choose each model only once")
+    if len(args.gpus) not in (1, len(args.models)):
+        parser.error("Supply one shared GPU or exactly one GPU per model")
+    devices = (dict.fromkeys(args.models, args.gpus[0]) if len(args.gpus) == 1
+               else dict(zip(args.models, args.gpus)))
     os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-    os.environ["CUDA_VISIBLE_DEVICES"] = "2"
+    os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(args.gpus)
     for tag in args.models:
         if not has_weights(MODELS[tag]):
             parser.error(f"Missing model weights: {MODELS[tag]}")
-    import torch
-    if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
-        parser.error("CUDA GPU 2 with BF16 support is required")
-    print(f"GPU 2 -> cuda:0 ({torch.cuda.get_device_name(0)})", flush=True)
+    # Release all CUDA contexts immediately after validating the selected GPUs.
+    run(sys.executable, "-c", """
+import os, torch
+devices = os.environ['CUDA_VISIBLE_DEVICES'].split(',')
+if torch.cuda.device_count() != len(devices):
+    raise SystemExit(f'Not all requested GPUs are visible: {devices}')
+for i, gpu in enumerate(devices):
+    with torch.cuda.device(i):
+        free, total = torch.cuda.mem_get_info()
+        print(f'GPU {gpu}: {torch.cuda.get_device_name(i)}, {free/2**30:.1f}/{total/2**30:.1f} GiB free')
+        if not torch.cuda.is_bf16_supported():
+            raise SystemExit(f'GPU {gpu} requires BF16 support')
+""")
     sizes = SIZES[args.size]
     root = new_directory(f"visa_lora_to_mvtec_4class_then_bbox_{'_'.join(args.models)}_{args.size}")
     print(f"Run: {root}", flush=True)
     data = prepare(root, sizes)
     write_json(root / "run.json", {
-        "models": {t: str(MODELS[t]) for t in args.models}, "gpu": 2, "seed": SEED,
+        "models": {t: str(MODELS[t]) for t in args.models}, "gpu_by_model": devices, "seed": SEED,
         "size": args.size, "test_samples": len(read_rows(data / "mvtec_test.json")),
         "split": json.loads((data / "split.json").read_text(encoding="utf-8")),
         "stages": ["class", "bbox"], "epochs_per_stage": 1,
     })
-    completed = []
-    for tag in args.models:
-        model, dest = MODELS[tag], root / tag
-        previous = None
-        for number, task in enumerate(("class", "bbox"), 1):
-            stage = dest / f"stage{number}"
-            evaluate(model, data, task, dest / "base" / task, sizes[2])
-            previous = train(model, data, task, stage / "lora", previous)
-            # Keep adapters, but only one temporary merged vLLM checkpoint at a time.
-            with TemporaryDirectory(dir=stage) as tmp:
-                merged = Path(tmp) / "merged"
-                run(*SWIFT, "export", "--model", model, "--adapters", previous,
-                    "--merge_lora", "true", "--output_dir", merged)
-                evaluate(merged, data, task, stage / task, sizes[2])
-        completed.append(tag)
-        limit = ["--limit", sizes[2]] if sizes[2] else []
-        run(sys.executable, HERE / "sft_report.py", "--root", root, "--models", *completed, *limit)
-        print(f"Comparison: {root / 'comparison.csv'}", flush=True)
+    parallel = len(args.gpus) > 1
+    completed, failed = set(), []
+    limit = ["--limit", sizes[2]] if sizes[2] else []
+    with ThreadPoolExecutor(max_workers=len(args.gpus)) as pool:
+        jobs = {pool.submit(run_one, tag, gpu, root, data, sizes[2], parallel): tag
+                for tag, gpu in devices.items()}
+        # Only the parent updates comparison files, even if both GPUs finish together.
+        for job in as_completed(jobs):
+            tag = jobs[job]
+            if job.exception():
+                failed.append(tag)
+                print(f"[{tag}] failed: {job.exception()}. Check {root / tag}", file=sys.stderr, flush=True)
+                continue
+            completed.add(tag)
+            ready = [model for model in args.models if model in completed]
+            run(sys.executable, HERE / "sft_report.py", "--root", root, "--models", *ready, *limit)
+            print(f"Comparison: {root / 'comparison.csv'}", flush=True)
+    if failed:
+        raise SystemExit(f"Failed models: {failed}. Completed outputs preserved in {root}")
 
 
 if __name__ == "__main__":
