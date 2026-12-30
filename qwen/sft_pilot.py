@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import random
+import shutil
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -13,10 +14,11 @@ from itertools import count
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from run_mask_review import DATA_ROOT, gpu_list
+from run_mask_review import DATA_ROOT, choice_order, gpu_list
 from run_suite import MODELS, OUTPUTS, has_weights
-from score_mask_review import DEFAULT_LABELS, index_rows, match_labels, read_rows, write_json
+from score_mask_review import CLASS_LABELS, DEFAULT_LABELS, index_rows, match_labels, read_rows, write_json
 from sft_data import ROOT
+from sft_report import read_evaluation
 
 
 HERE = Path(__file__).resolve().parent
@@ -57,6 +59,38 @@ def prepare(root, sizes):
     return data
 
 
+def reuse_baselines(source, root, tags, test_size):
+    """Copy only complete, verifiable base evaluations into a fresh run."""
+    config = json.loads((source / "run.json").read_text(encoding="utf-8"))
+    if config.get("seed") != SEED or any(config["models"].get(t) != str(MODELS[t]) for t in tags):
+        raise ValueError(f"Different base models or choice seed in {source}")
+    test = read_rows(root / "data/mvtec_test.json")
+    if test != read_rows(source / "data/mvtec_test.json"):
+        raise ValueError(f"Different MVTec test set in {source}. Check --size or omit --reuse-base.")
+    cohort = {}
+    for key, row in index_rows(test).items():
+        choices = choice_order(row, SEED)
+        cohort[key] = (row["image"], {k: CLASS_LABELS[v] for k, v in choices.items()})
+    labels = read_rows(DEFAULT_LABELS)
+    reused = []
+    for tag in tags:
+        for task in ("class", "bbox"):
+            rel = Path(tag) / "base" / task
+            if not (source / rel).is_dir():
+                continue
+            try:
+                read_evaluation(source / rel, task, labels, test_size, cohort)
+            except (FileNotFoundError, ValueError, KeyError, TypeError) as error:
+                print(f"Recomputing {rel}: {error}", flush=True)
+                continue
+            (root / rel).mkdir(parents=True)
+            for file in ("qwen_mvtec_musc_predictions.json", "qwen_mvtec_musc_metrics.json"):
+                shutil.copyfile(source / rel / file, root / rel / file)
+            print(f"Reused verified baseline: {source / rel}", flush=True)
+            reused.append(str(rel))
+    return reused
+
+
 def train(execute, model, data, task, folder, previous=None):
     # --adapters resumes the parameters but starts a new optimizer and epoch.
     init = ["--adapters", previous] if previous else []
@@ -91,7 +125,7 @@ def run_one(tag, gpu, root, data, test_size, parallel):
     # process's visible devices while the other model is running.
     env = dict(os.environ, CUDA_VISIBLE_DEVICES=gpu, PYTHONUNBUFFERED="1")
     model, dest = MODELS[tag], root / tag
-    dest.mkdir()
+    dest.mkdir(exist_ok=True)
     if parallel:
         print(f"[{tag}] GPU {gpu} -> cuda:0 | log: {dest / 'run.log'}", flush=True)
     with ((dest / "run.log").open("w", encoding="utf-8") if parallel else nullcontext()) as log:
@@ -99,8 +133,10 @@ def run_one(tag, gpu, root, data, test_size, parallel):
         previous = None
         for number, task in enumerate(("class", "bbox"), 1):
             stage = dest / f"stage{number}"
-            print(f"[{tag} GPU {gpu}] {task}: evaluating base model", flush=True)
-            evaluate(execute, model, data, task, dest / "base" / task, test_size)
+            baseline = dest / "base" / task
+            if not (baseline / "qwen_mvtec_musc_metrics.json").exists():
+                print(f"[{tag} GPU {gpu}] {task}: evaluating base model", flush=True)
+                evaluate(execute, model, data, task, baseline, test_size)
             print(f"[{tag} GPU {gpu}] {task}: training", flush=True)
             previous = train(execute, model, data, task, stage / "lora", previous)
             print(f"[{tag} GPU {gpu}] {task}: merging and evaluating", flush=True)
@@ -117,7 +153,11 @@ def main():
     parser.add_argument("--size", choices=SIZES, default="full", help="Default: full VisA and MVTec")
     parser.add_argument("--gpus", type=gpu_list, default="2",
                         help="One GPU for sequential runs, or one per model in --models order (e.g. 2,7)")
+    parser.add_argument("--reuse-base", type=Path, metavar="PREVIOUS_RUN",
+                        help="Reuse verified base predictions from an earlier run. Training always starts fresh.")
     args = parser.parse_args()
+    if args.reuse_base and not (args.reuse_base / "run.json").is_file():
+        parser.error(f"Missing run.json in {args.reuse_base}")
     if len(set(args.models)) != len(args.models):
         parser.error("Choose each model only once")
     if len(args.gpus) not in (1, len(args.models)):
@@ -146,11 +186,13 @@ for i, gpu in enumerate(devices):
     root = new_directory(f"visa_lora_to_mvtec_4class_then_bbox_{'_'.join(args.models)}_{args.size}")
     print(f"Run: {root}", flush=True)
     data = prepare(root, sizes)
+    reused = reuse_baselines(args.reuse_base, root, args.models, sizes[2]) if args.reuse_base else []
     write_json(root / "run.json", {
         "models": {t: str(MODELS[t]) for t in args.models}, "gpu_by_model": devices, "seed": SEED,
         "size": args.size, "test_samples": len(read_rows(data / "mvtec_test.json")),
         "split": json.loads((data / "split.json").read_text(encoding="utf-8")),
         "stages": ["class", "bbox"], "epochs_per_stage": 1,
+        "baseline_source": str(args.reuse_base) if args.reuse_base else None, "reused": reused,
     })
     parallel = len(args.gpus) > 1
     completed, failed = set(), []

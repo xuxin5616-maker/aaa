@@ -19,6 +19,16 @@ if [[ -f "$compat/libcuda.so.1" ]]; then
     export LD_LIBRARY_PATH="$compat${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
 
+# The old .ready-4.6.2 marker only verified CLI startup. The Arrow writer
+# imports datasets.features.Json later, during Dataset.map().
+check_dataset_features() {
+    CUDA_VISIBLE_DEVICES="" "$1" - <<'PY'
+import datasets
+from datasets.features import Json, List
+print(f"Training environment: datasets {datasets.__version__}, messages feature {List(Json())}")
+PY
+}
+
 # Use the original vLLM Python for evaluation. Install training dependencies
 # only in the separate virtual environment, sharing its CUDA PyTorch wheels.
 if [[ -z "${SFT_PYTHON:-}" ]]; then
@@ -26,11 +36,16 @@ if [[ -z "${SFT_PYTHON:-}" ]]; then
     if [[ ! -x "$env_dir/bin/python" ]]; then
         python -m venv --system-site-packages "$env_dir"
     fi
-    if [[ ! -f "$env_dir/.ready-4.6.2" ]]; then
-        "$env_dir/bin/python" -m pip install 'ms-swift==4.6.2' 'transformers>=5.2,<5.27' 'qwen-vl-utils>=0.0.14' decord
+    ready="$env_dir/.ready-swift4.6.2-datasets4.8.4"
+    if [[ ! -f "$ready" ]] || ! check_dataset_features "$env_dir/bin/python"; then
+        "$env_dir/bin/python" -m pip install 'ms-swift==4.6.2' 'datasets==4.8.4' \
+            'transformers>=5.2,<5.27' 'qwen-vl-utils>=0.0.14' decord
         CUDA_VISIBLE_DEVICES="" "$env_dir/bin/python" -m swift.cli.main sft --help >/dev/null
-        touch "$env_dir/.ready-4.6.2"
+        check_dataset_features "$env_dir/bin/python"
+        touch "$ready"
     fi
     export SFT_PYTHON="$env_dir/bin/python"
+else
+    check_dataset_features "$SFT_PYTHON"
 fi
 exec python -u qwen/sft_pilot.py "$@"
